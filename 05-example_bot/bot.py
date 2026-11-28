@@ -23,6 +23,12 @@ STORE = BookingStore(os.getenv("DATABASE_URL"))
 CODE_RE = re.compile(r"\bBR-[0-9A-F]{24}\b", re.I)
 WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 CONFIRM = {"подтверждаю", "да", "да, подтверждаю", "confirm", "yes"}
+GREETING_RE = re.compile(
+    r"^(шалом|привет(?:ствую|ик)?|здравствуйте|здрасте|салют|"
+    r"доброе утро|добрый день|добрый вечер|хай|йо|hello|hi|hey)\b[\s!?,.:;👋—–-]*",
+    re.I,
+)
+THANKS_RE = re.compile(r"(?:спасибо(?: большое)?|большое спасибо|спс|благодарю|мерси|thanks|thank you)[\s!.🙂🙏]*", re.I)
 CANCEL_DRAFT = {"отмена", "отменить заявку", "не надо", "нет", "cancel", "no"}
 
 
@@ -75,15 +81,35 @@ def chat(message, history, state):
     now = datetime.now(TZ)
     draft = dict(state or {})
     try:
-        reply, updated = handle(message.strip(), draft, now)
-        return reply, updated
+        message = message.strip()
+        greeting = GREETING_RE.match(message)
+        if greeting:
+            word = greeting[1].casefold()
+            if word in {"hello", "hi", "hey"}:
+                hello = "Hi! 👋"
+                offer = "How can I help?"
+            else:
+                hello = "Шалом! 👋" if word == "шалом" else (
+                    "Здравствуйте! 👋" if word in {"здравствуйте", "здрасте"} else "Привет! 👋"
+                )
+                offer = "Чем помочь? Подсказать по услугам или подобрать время?"
+            message = message[greeting.end():]
+            if not message:
+                return f"{hello} {offer}", draft
+            reply, updated = handle(message, draft, now)
+            return f"{hello} {reply}", updated
+        if THANKS_RE.fullmatch(message):
+            if message.casefold().startswith(("thanks", "thank you")):
+                return "You're welcome! Happy to help.", draft
+            return "Пожалуйста! Если ещё что-то понадобится, я на связи.", draft
+        return handle(message, draft, now)
     except psycopg2.Error as error:
         logging.error("Booking database operation failed (SQLSTATE %s)", error.pgcode)
-        return ("Не удалось проверить результат в базе. Если вы подтверждали визит, "
+        return ("Похоже, база сейчас не отвечает. Если вы подтверждали запись, "
                 "повторите «Подтверждаю» в этом чате."), draft
     except Exception:
         logging.warning("Could not interpret the chat message")
-        return "Не удалось обработать сообщение. Попробуйте ещё раз.", draft
+        return "Что-то пошло не так. Можете отправить сообщение ещё раз?", draft
 
 
 def handle(message, draft, now):
@@ -93,11 +119,11 @@ def handle(message, draft, now):
         row = STORE.lookup(code[0].upper())
         if row:
             service, master, start = row
-            return f"Бронь {code[0].upper()}: {service}, {format_time(start)}, мастер {master}.", draft
-        return "Бронь с таким кодом не найдена. Проверьте код и попробуйте снова.", draft
+            return f"Нашёл вашу запись! {service} — {format_time(start)} (Омск), мастер {master}.", draft
+        return "Не нашёл запись по этому коду. Проверьте, пожалуйста, что он скопировался целиком.", draft
 
     if command in CANCEL_DRAFT and draft:
-        return "Черновик заявки сброшен. Можно начать запись заново.", {}
+        return "Хорошо, сбросил черновик. Если захотите записаться, подберём время заново.", {}
     if command in CONFIRM and draft.get("code"):
         start = datetime.fromisoformat(draft["start"])
         master = draft.get("master")
@@ -105,19 +131,19 @@ def handle(message, draft, now):
         if row:
             barber, actual_start = row
             return (
-                f"✅ Запись подтверждена. {draft['service']} — {format_time(actual_start)} "
+                f"✅ Готово, вы записаны! {draft['service']} — {format_time(actual_start)} "
                 f"(Омск), мастер {barber}. Код брони: {draft['code']}. "
-                "Сохраните код, чтобы позже проверить запись.",
+                "Сохраните его, и я смогу напомнить детали. До встречи!",
                 {},
             )
-        reply = "Этот слот уже недоступен." + alternatives(STORE.available(now, master), start)
+        reply = "Пока мы уточняли детали, это время стало недоступно." + alternatives(STORE.available(now, master), start)
         draft.pop("code", None)
-        return reply + " Укажите другое время.", draft
+        return reply + " Какое время вам подойдёт?", draft
 
     data = interpret(message, {k: v for k, v in draft.items() if k != "code"}, now)
     intent = data.get("intent")
     if intent == "lookup":
-        return "Пришлите код брони из подтверждения, чтобы я мог найти запись.", draft
+        return "Давайте проверим! Пришлите код из подтверждения, он начинается с BR-.", draft
     if intent == "date":
         return f"Сегодня {WEEKDAYS[now.weekday()]}, {now:%d.%m.%Y}, по времени Омска.", draft
 
@@ -133,7 +159,7 @@ def handle(message, draft, now):
             elif allowed and value not in allowed:
                 draft.pop("code", None)
                 if key == "master":
-                    return "Выберите Артёма, Дениса, Игоря или любого свободного мастера.", draft
+                    return "Могу предложить Артёма, Дениса или Игоря. К кому хотите записаться? Можно к любому свободному.", draft
                 draft.pop(key, None)
                 continue
             if draft.get(key) != value:
@@ -145,34 +171,34 @@ def handle(message, draft, now):
             ("name", "имя"), ("service", "услугу"), ("date", "дату"), ("time", "время"),
         ) if not draft.get(key)]
         if missing:
-            return "Для записи укажите " + ", ".join(missing) + ".", draft
+            return "Давайте подберём время! Подскажите, пожалуйста, " + ", ".join(missing) + ".", draft
         try:
             start = datetime.fromisoformat(f"{draft['date']}T{draft['time']}").replace(tzinfo=TZ)
         except ValueError:
             draft.pop("date", None)
             draft.pop("time", None)
-            return "Укажите дату и время ещё раз, например «30 ноября в 14:00».", draft
+            return "Подскажите, пожалуйста, дату и время ещё раз. Например, «30 ноября в 14:00».", draft
         available = STORE.available(now, draft.get("master"))
         if not any(at == start for at, _ in available):
-            return ("Этот слот недоступен. Принимаем по началу часа, на ближайшие 30 дней."
-                    + alternatives(available, start) + " Укажите другое время."), draft
+            return ("На это время записать не получится. Запись открыта на 30 дней, визиты начинаются в начале часа."
+                    + alternatives(available, start) + " Какое время вам подойдёт?"), draft
         draft["start"] = start.isoformat()
         draft.setdefault("code", "BR-" + secrets.token_hex(12).upper())
         master = draft.get("master") or "любой свободный"
         return (
-            f"{draft['name']}, проверьте детали: {draft['service']}, {format_time(start)} "
-            f"(Омск), мастер: {master}. Напишите «Подтверждаю», чтобы забронировать слот.",
+            f"{draft['name']}, вот что получилось: {draft['service']}, {format_time(start)} "
+            f"(Омск), мастер — {master}. Всё верно? Напишите «Подтверждаю», и я забронирую время.",
             draft,
         )
 
     if intent == "faq":
         return facts(data.get("topic")), draft
-    return "Могу подсказать услуги и часы работы, оформить запись или найти её по коду брони.", draft
+    return "Чем помочь? Могу подсказать цены, подобрать время или напомнить детали по коду брони.", draft
 
 
 def facts(topic):
     answers = {
-        "services": "\n".join(f"- {service} — {price} ₽" for service, price in SERVICES.items()),
+        "services": "Конечно! Вот что у нас есть:\n\n" + "\n".join(f"- {service} — {price} ₽" for service, price in SERVICES.items()),
         "hours": "Работаем с понедельника по субботу с 10:00 до 21:00, воскресенье — выходной.",
         "address": "Наш адрес: ул. Стрижки, 7.",
         "masters": "Наши мастера: " + ", ".join(SCHEDULE) + ".",
